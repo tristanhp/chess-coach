@@ -4,6 +4,23 @@ Local [MCP](https://modelcontextprotocol.io) server (stdio, FastMCP) that lets C
 chess.com games. Uses only the public Published-Data API (no login), Stockfish for analysis, and a SQLite
 cache so nothing is fetched or analysed twice. Outputs are compact text (numbers, not JSON dumps).
 
+## Roadmap: chess-llm (in progress)
+
+LLMs invent chess moves; Stockfish is right but explains nothing. Next stage: fine-tune a ~3B open model to
+comment on positions like a coach **without contradicting the engine**, and measure its hallucinations
+automatically (python-chess for legality, Stockfish for quality).
+
+- **Data:** Lichess games + puzzles → Stockfish labels → frontier-model commentary → automatic filtering of any
+  illegal move or wrong evaluation
+- **Training:** QLoRA SFT → DPO (chosen = consistent with the engine, rejected = invented or wrong) → GRPO with a
+  verifiable reward (legal move, Stockfish top-3, correct assessment)
+- **Evals:** illegal-move rate, best-move agreement, assessment/verdict accuracy, LLM-as-judge for teaching
+  quality; base vs SFT vs DPO vs GRPO, tracked in W&B
+- **Serving:** vLLM, AWQ 4-bit benchmark (latency, throughput, VRAM), Hugging Face Hub release, exposed as a tool
+  in this MCP server
+
+Design spec: [docs/chess-llm-spec.md](docs/chess-llm-spec.md). Results will be added here as each stage lands.
+
 ## Install
 
 ```bash
