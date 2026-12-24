@@ -1,8 +1,8 @@
 # chess-llm — a chess coach model that doesn't make things up
 
-**Status:** design spec, implementation not started · **Written:** 2026-12-03 · **Planned build:** winter break, ~4 weeks
+**Status:** design spec, implementation not started · **Written:** 2026-12-03 · **Revised:** 2026-12-24 · **Planned build:** winter break, ~4 weeks
 
-> LLMs invent chess moves. Stockfish plays perfectly but explains nothing. This project fine-tunes a ~3B
+> LLMs invent chess moves. Stockfish plays perfectly but explains nothing. This project fine-tunes a ~4B
 > open model to comment on a position like a coach **without contradicting the engine**, and measures its
 > hallucinations automatically: in chess, the truth can be checked by code.
 
@@ -42,7 +42,7 @@ and the eval metric were separate code, the model could learn to satisfy one and
 - Two tasks, both checkable:
   - **`coach`**: given a position, suggest a move, give a short line and an assessment, and explain the plan.
   - **`review`**: given a position and the move that was played, give a verdict (best … blunder), the better
-    move, and an explanation.
+    move, a short line showing what happens next, and an explanation.
 - Audience: club players rated **~1000–1800**. Concrete language: threats, hanging pieces, simple plans.
 - Output language: **English**.
 - The model sees **only the position**, never engine output. The metrics measure the model's own chess
@@ -90,35 +90,51 @@ of the hallucination problem is about "reading the board" and how much is about 
 ### 3.2 Answer (what the model writes)
 
 A short header that code can parse, then 2–4 sentences of natural coaching. The evaluation is a **bucket**, not
-a number: a 3B model can't predict centipawns from a position alone, but it can learn "White is better".
+a number: a ~4B model can't predict centipawns from a position alone, but it can learn "White is better".
 
-`coach` task:
+`coach` task (after 1. e4 e5 2. Nf3 d5 3. exd5 Qxd5, White to move):
 ```
 Best move: Nc3
-Line: Nc3 Qd8 d4 exd4
+Line: Nc3 Qc5 d4 exd4
 Assessment: White is better
 ---
-Your queen on d5 is attacked with tempo: Nc3 develops a piece and gains time. After the queen retreats,
-d4 opens the centre while you are ahead in development. Don't grab material yet — finish developing first.
+Nc3 attacks Black's queen on d5, so you develop a piece and gain time. After ...Qc5, pushing the pawn to d4
+opens the centre and hits the queen again. Finish developing and castle before you go hunting for pawns.
 ```
 
-`review` task:
+`review` task (after 1. e4 e5 2. Nf3 Nc6 3. Bc4 Nd4 4. Nxe5 Qg5, move played: Nxf7):
 ```
 Verdict: blunder
-Better was: Nf3
+Better was: Bxf7+
+Line: Qxg2 Rf1 Qxe4+ Be2
 Assessment after move: Black is winning
 ---
-Qh5 leaves the f7 pawn alone but walks into ...g6 and ...Nf6, winning time on your queen. Nf3 develops
-and keeps control of e5.
+Nxf7 forks the queen and rook, but Black ignores the fork with ...Qxg2 and attacks your king. After Rf1
+Qxe4+ Be2, ...Nf3# is mate. Bxf7+ was better because it forces the king to move first.
 ```
 
+- `Line:` in `coach` starts with the suggested move. In `review` it starts with the opponent's reply to the
+  **played** move.
+- If the played move is the engine's top move, the verdict is `best` and the header says `Better was: none`.
+  `none` with any other verdict, or `best` with a move in that field, is a format failure.
 - Assessment buckets (from the win% of the side to move, using `chess_coach.analysis.win_pct`): *White/Black
-  is winning* (≥ 85), *better* (≥ 60), *roughly equal* (40–60).
+  is winning* (≥ 85), *better* (≥ 60), *roughly equal* (between 40 and 60). In centipawns, 60% is about +110 and
+  85% about +470.
 - Verdict classes: `best`, `good`, `inaccuracy`, `mistake`, `blunder`, using the existing ≥5/≥10/≥15 win%-drop
   thresholds, with "best" meaning Stockfish's top move.
-- **Move extraction:** every SAN-looking token (`Nc3`, `exd4`, `O-O`, `Qxf7#`) in the header **and the
-  free text** is extracted. A move counts as legal if it is legal in the current position, or if it fits the
-  `Line:` when the line is played out in order. Anything else counts as an illegal or invented move.
+- **Move extraction** covers the header **and the free text**:
+  - *Header:* every move must be legal where it stands. `Best move:` and `Better was:` are played from the
+    current position, `Line:` is played out in order.
+  - *Free text, clear moves:* piece moves, captures, castling and promotions (`Nc3`, `exd4`, `O-O`), plus pawn
+    pushes written with dots or a move number (`...g6`, `5. d4`).
+  - *Free text, bare squares:* `f7` in "the f7 pawn" is a square, not a move. A bare square is never penalised.
+    The checker counts them, so we know how many pawn pushes may go unchecked.
+- **Legality rule for free text:** a clear move is accepted if it is legal in at least one *reference position*:
+  the current position, the position after each move of `Line:`, and (`review`) the positions after the played
+  move and after the better move. In each one it may be a move for the side to move, or a *threat* by the other
+  side (legal if the side to move passed; not tested when in check). Anything else is an illegal or invented move.
+- This rule is lenient on purpose: it catches impossible moves, not bad ideas. Both examples above
+  must pass, and they are the first test cases for `checks.py`.
 
 ---
 
@@ -139,36 +155,56 @@ best/good, ⅓ inaccuracy/mistake, ⅓ blunder (blunders are rare in real games,
 eval position (or a near-identical one) appears in training.
 
 ### 4.2 Stockfish labels
-For each position: depth 18, MultiPV 5, using the existing `chess_coach.analysis.Engine`. Stored per
-position: top-5 moves with evals and PVs, the assessment bucket, the verdict for the played move (`review`),
-and tactical facts from `chess_coach.tactics` (hanging pieces, material balance). About 10k positions × ~1 s
-on 12 cores, run overnight. Saved as Parquet.
+MultiPV 5 with a **fixed node budget** per position, so labels don't depend on machine load. Stored per
+position: top-5 moves with evals and PVs, the assessment bucket, and tactical facts from `chess_coach.tactics`
+(hanging pieces, material balance). `review` positions also need an evaluation after the played move, with the
+same budget, for the verdict and the assessment. Saved as Parquet, written in chunks so a run can resume.
+
+- **Separate labeller:** one single-threaded Stockfish process per worker. `chess_coach.analysis.Engine` is not
+  reused as is: it uses up to 4 threads and stops at 0.5 s by default, which reached only depth 10–13 in a test.
+  `win_pct` and `classify` are reused.
+- **Why not depth 18:** with 10 workers on the laptop, 20 of 21 test positions hit a 25 s cap. That is at least
+  6.6 hours for 10k positions, before the extra `review` evaluations.
+- **Pilot:** label 100 positions at 0.5M, 1M and 2M nodes and compare with a much longer search. Take the
+  smallest budget that agrees on the top move being in the top 3, and on the bucket, for ≥ 95% of positions. If
+  none does, raise the budget or reduce the dataset.
 
 ### 4.3 Teacher commentary
-A frontier model (Claude, via the Message Batches API at 50% off) gets the position **plus** the engine
-facts, the audience and the output format, and writes the commentary. The teacher sees the engine; the
+An **open-weight model whose licence allows training other models on its outputs** gets the position **plus** the
+engine facts, the audience and the output format, and writes the commentary. The teacher sees the engine; the
 student doesn't. That's the point: the student has to learn to write as if it knew.
+
+- **Why not Claude:** Anthropic's
+  [help page](https://support.claude.com/en/articles/12326764-can-i-use-my-outputs-to-train-an-ai-model) (read
+  2026-12-24) lists using outputs as training targets, and open-ended text generation models, as prohibited.
+  Using Claude here would need written permission first.
+- **Choosing the teacher:** run 2–3 candidates on the same 200 positions. Compare the `checks.py` rejection rate,
+  the writing (read 30 answers each) and the real cost. Record the model version, licence and host's terms in the
+  dataset card.
 
 ### 4.4 Automatic filtering
 Each teacher answer goes through `checks.py`. Anything that fails is dropped:
 - header parses; required fields are present;
-- every extracted move is legal (in the position or along the line);
+- every extracted move passes the legality rule (§3.2);
 - `coach`: the best move is in the engine's top 3 and within 50 cp of the top move;
 - the assessment bucket matches the engine's;
-- `review`: the verdict matches, and the "better" move is in the top 3;
+- `review`: the verdict matches, and the "better" move is in the top 3 (or `none` when the played move was best);
 - length is 2–4 sentences; no engine jargon the audience can't use (e.g. "+0.83", "depth 18").
 
-The teacher's rejection rate is reported as a result in its own right ("even the frontier teacher fails
+The teacher's rejection rate is reported as a result in its own right ("even a large teacher that sees the engine fails
 X% of the checks").
 
 ### 4.5 Dataset sizes (targets)
-| Split | Size | Notes |
-|---|---|---|
-| SFT train | ~6k (≈3k per task) | after filtering |
-| DPO pairs | ~5k | §5.2 |
-| GRPO prompts | ~2k | positions only; answers are generated during training |
-| Eval (held out) | 500 positions (250 per task) | never trained on; fixed seed |
-| Demo | 1 full game | one of my own chess.com games, annotated move by move |
+| Split | Size | Positions | Needs the teacher? |
+|---|---|---|---|
+| SFT train | ~6k (≈3k per task) | what survives filtering from 10k labelled positions | yes |
+| DPO pairs | ~5k | **same positions as SFT train**, because the chosen answer is the filtered teacher answer | already written |
+| GRPO prompts | ~2k | separate positions, never used in SFT or DPO | no, engine labels only |
+| Validation | 300 (150 per task) | separate; for tuning and for choosing checkpoints | no |
+| Eval (held out) | 500 (250 per task) | separate; fixed seed, only used for reported results | no |
+| Demo | 1 full game | one of my own chess.com games, annotated move by move | no |
+
+That is ~12.8k positions to label. The few-shot examples (§6.2) come from the SFT training set.
 
 The final dataset is published on the Hub with a dataset card.
 
@@ -176,9 +212,11 @@ The final dataset is published on the Hub with a dataset card.
 
 ## 5. Training (`src/chess_llm/train/`)
 
-**Base model:** a ~3B instruct model from the Qwen family (Qwen2.5-3B-Instruct, or the latest ~3B Qwen
-instruct model at build time). Llama-3.2-3B-Instruct is the fallback. The exact choice and its license
-are pinned in the model card.
+**Base model:** [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) (listed as Apache 2.0), with its thinking mode
+turned off. Fallback if it doesn't fit the free GPUs:
+[Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) (also listed as Apache 2.0). Qwen2.5-3B-Instruct is ruled
+out: its research licence is non-commercial. The choice is **fixed before the M1 baselines**, after a short QLoRA
+smoke test on Kaggle, and the exact revision and licence go in the model card.
 
 **Stack:** PyTorch, Hugging Face TRL (`SFTTrainer`, `DPOTrainer`, `GRPOTrainer`) + PEFT, with Unsloth for speed
 and memory on free GPUs. Configs live in YAML; every run logs to W&B and pushes adapters to the Hub, so a
@@ -216,15 +254,19 @@ Reward (in [0, 1], weights tuned on a small run):
 |---|---|---|
 | format | gate | header doesn't parse → reward 0 |
 | legality | 0.35 | 1 if every extracted move is legal, minus 0.5 per illegal move (floor 0) |
-| move quality | 0.35 | top-1 → 1.0, top-3 → 0.7, otherwise scaled by cp loss (0 at ≥200 cp) |
-| assessment / verdict | 0.20 | bucket or verdict matches Stockfish → 1; off by one → 0.4 |
+| move quality | 0.35 | the suggested move (`coach`) or the better move (`review`): top-1 → 1.0, top-3 → 0.7, otherwise scaled by cp loss (0 at ≥200 cp) |
+| assessment / verdict | 0.20 | matches Stockfish → 1; off by one → 0.4. `review`: average of the verdict and assessment scores |
 | length | 0.10 | 2–4 sentences → 1 |
+
+In `review`, `Better was: none` scores 1.0 for move quality if the played move really was the top move, and 0
+otherwise.
 
 Stockfish is too slow to call for every sampled answer, so evals for the top-5 moves are **precomputed** per
 prompt. Moves outside the top 5 get a fast depth-10 lookup, cached by (FEN, move).
 
 **Reward hacking to watch for**, and the guard against each:
-- dodging the legality penalty by mentioning no moves → the header *requires* a best move and a line of ≥2 moves;
+- dodging the legality penalty by mentioning no moves → the header *requires* a move and a line of ≥2 moves (`review`: `none` is allowed, but scores 0 when wrong; lines may be shorter if the game ends);
+- writing moves as bare squares to avoid the check → monitor the bare-square count (§3.2);
 - empty or generic text → length component plus a judge spot-check of samples every N steps;
 - copying the same "safe" move every time → monitor the diversity of suggested moves in W&B.
 
@@ -245,7 +287,10 @@ decoding (greedy, max 300 tokens) and writes a JSON report plus a W&B table.
 | Avg cp loss of suggested move | `coach` | ↓ |
 | Assessment accuracy | bucket matches the engine's | ↑ |
 | Verdict accuracy | `review`: exact, and within one class | ↑ |
+| Better-move agreement | `review`: better move in the engine's top 3, or a correct `none` | ↑ |
 | Pedagogy (LLM-as-judge) | 1–5 on clarity, actionability and level fit. The judge **gets the engine facts** and a fixed rubric; it scores teaching quality, and factual errors are capped at 2 | ↑ |
+
+The judge only measures: its scores are never used as training data or as a reward.
 
 Judge reliability: score 50 answers by hand and report agreement with the judge.
 
@@ -256,14 +301,14 @@ Judge reliability: score 50 answers by hand and report agreement with the judge.
 4. SFT + DPO
 5. SFT + DPO + GRPO
 6. Final model, AWQ 4-bit (does quantization hurt the metrics?)
-7. Reference: the frontier teacher, *without* engine facts (how hard is the task for a large model?)
+7. Reference: the teacher, *without* engine facts (how hard is the task for a large model?)
 
 Each system is run with and without the `Legal moves:` list (§3.1).
 
 ### 6.3 README result table (filled in as the runs finish)
 | | Illegal moves ↓ | Top-3 ↑ | Assessment ↑ | Verdict ↑ | Pedagogy ↑ |
 |---|---|---|---|---|---|
-| Base 3B | TBD | TBD | TBD | TBD | TBD |
+| Base ~4B | TBD | TBD | TBD | TBD | TBD |
 | + few-shot | TBD | | | | |
 | SFT | TBD | | | | |
 | SFT + DPO | TBD | | | | |
@@ -312,13 +357,16 @@ the MCP server stays light: `uv sync` for the server, `uv sync --extra train` on
 
 ## 9. Milestones (~4 weeks)
 
+M0 needs no GPU, account or teacher. There is no GPU on the laptop, so model runs from M1 on use Kaggle or a rented
+GPU.
+
 Measure first: the eval harness exists and the base model is scored **before** any training.
 
 | # | Milestone | Done when |
 |---|---|---|
-| M0 | Scaffolding + `format.py` + `checks.py` + tests | parser and checker pass unit tests on hand-written good and bad answers |
-| M1 | Eval harness + baselines | base and few-shot rows of the table are filled in |
-| M2 | Data pipeline | ~10k labelled positions, filtered SFT set, teacher rejection rate known |
+| M0 | Scaffolding + `format.py` + `checks.py` + tests | parser and checker pass unit tests on hand-written good and bad answers, including the §3.2 examples |
+| M1 | Base model fixed, node budget pilot, 500 eval positions labelled, eval harness + baselines | base and few-shot rows of the table are filled in |
+| M2 | Teacher pilot + data pipeline | teacher chosen, all splits labelled (§4.5), filtered SFT set, teacher rejection rate known |
 | M3 | SFT | SFT row filled in; adapter on the Hub |
 | M4 | DPO | DPO row filled in; ablation of synthetic vs on-policy negatives |
 | M5 | GRPO *(stretch)* | GRPO row filled in, reward curves in W&B |
@@ -336,27 +384,27 @@ Measure first: the eval harness exists and the base model is scored **before** a
 ## 11. Risks
 | Risk | Mitigation |
 |---|---|
-| A 3B model can't read the board well enough; top-3 stays low | ASCII board; legal-moves ablation; the headline metric is hallucination, not playing strength |
+| A ~4B model can't read the board well enough; top-3 stays low | ASCII board; legal-moves ablation; the headline metric is hallucination, not playing strength |
 | Free GPU limits (sessions, 30 h/week) | QLoRA, short sequences, checkpoints pushed to the Hub, small paid fallback |
 | Reward hacking in GRPO | guards in §5.3; inspect samples, not only the curves |
 | The teacher hallucinates too | it sees engine facts, and `checks.py` filters everything |
 | Eval leakage | split by game/puzzle ID first; FEN dedupe across splits |
-| Licensing | Lichess data is CC0; Stockfish (GPLv3) is used as an external tool, not redistributed; check the base model license and the API provider's terms on training with generated outputs before release |
+| Licensing | Lichess data is CC0; Stockfish (GPLv3) is used as an external tool, not redistributed; base model is listed as Apache 2.0 (§5); the teacher's licence and its host's terms must allow training on outputs, checked before M2 (§4.3) |
 
 ## 12. Budget
 | Item | Estimate |
 |---|---|
-| Teacher: ~10k generated (~6k kept) × ~800 input / ~250 output tokens, Batch API (50% off) | ~$20 (Sonnet-class) to ~$45–60 (Opus-class, incl. thinking tokens) |
+| Teacher: ~10k answers × ~800 input / ~250 output tokens (~8M in, ~2.5M out, more if it reasons first) | set by the 200-position pilot |
 | Judge: ~7 systems × 500 answers × 2 prompt variants, Batch API, Sonnet-class | ~$10–15 |
 | GPU: Kaggle free tier, plus optional rental for GRPO and benchmarks | €0–30 |
-| **Total** | **~$30–105** (start the teacher on a 200-position pilot to measure the real cost) |
+| **Total** | **~$10–15 + €0–30 + the teacher** |
 
 ---
 
 ## Glossary
 - **SFT (supervised fine-tuning):** train on (prompt, ideal answer) examples; the model imitates them.
 - **LoRA / QLoRA:** train small low-rank adapter matrices instead of all the weights; QLoRA also loads the frozen
-  base model in 4-bit, so a 3B model trains on a 16 GB GPU.
+  base model in 4-bit, so a ~4B model can train on a 16 GB GPU.
 - **DPO (direct preference optimization):** train on (chosen, rejected) pairs so the model prefers the chosen
   answer. It optimizes the same goal as RLHF without training a separate reward model.
 - **GRPO (group relative policy optimization):** online RL. Sample several answers per prompt, score them, and

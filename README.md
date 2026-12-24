@@ -6,11 +6,11 @@ cache so nothing is fetched or analysed twice. Outputs are compact text (numbers
 
 ## Roadmap: chess-llm (in progress)
 
-LLMs invent chess moves; Stockfish is right but explains nothing. Next stage: fine-tune a ~3B open model to
+LLMs invent chess moves; Stockfish is right but explains nothing. Next stage: fine-tune a ~4B open model to
 comment on positions like a coach **without contradicting the engine**, and measure its hallucinations
 automatically (python-chess for legality, Stockfish for quality).
 
-- **Data:** Lichess games + puzzles → Stockfish labels → frontier-model commentary → automatic filtering of any
+- **Data:** Lichess games + puzzles → Stockfish labels → open-weight teacher commentary → automatic filtering of any
   illegal move or wrong evaluation
 - **Training:** QLoRA SFT → DPO (chosen = consistent with the engine, rejected = invented or wrong) → GRPO with a
   verifiable reward (legal move, Stockfish top-3, correct assessment)
