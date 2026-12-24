@@ -34,6 +34,12 @@ uv run chess-coach-mcp           # start the MCP server (waits silently on stdin
 ```
 Python 3.11+, managed with `uv`. Tests marked `engine` need Stockfish; the lookup order is in the README.
 
+**In a git worktree, Stockfish is missing:** `bin/` is git-ignored, so it stays in the main checkout. Point to that copy,
+in the same shell command as the tests:
+```bash
+export CHESS_COACH_STOCKFISH="$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")/bin/stockfish"
+```
+
 ## Stage 1 rules
 - stdout carries the MCP protocol only. Logs and any `print()` must go to stderr.
 - Tool logic goes in `coach.py` and the modules it uses. `server.py` is only the MCP wiring.
