@@ -10,6 +10,8 @@ This is the second stage of the `chess-coach` repo. Stage 1 (`src/chess_coach/`)
 from Stockfish numbers and rules. Stage 2 (`src/chess_llm/`) trains a small model to write the coaching itself,
 then serves it back through the same MCP server.
 
+**End goal:** the trained model runs on my own laptop, without a GPU, in LM Studio or llama.cpp.
+
 ---
 
 ## 1. Why this is a good ML problem
@@ -50,6 +52,7 @@ and the eval metric were separate code, the model could learn to satisfy one and
 - Training pipeline: **SFT → DPO → GRPO**, staged. GRPO is the last stage and optional: the project is complete
   with SFT + DPO.
 - Eval harness comparing base / prompted base / SFT / DPO / GRPO (+ the quantized model), tracked in W&B.
+- **Local use:** a 4-bit **GGUF** version that runs on the laptop's CPU in LM Studio or llama.cpp (§7).
 - Serving with **vLLM**, **AWQ** 4-bit quantization benchmark, release on the **Hugging Face Hub**, and a new tool
   in the `chess-coach` MCP server.
 
@@ -204,7 +207,8 @@ X% of the checks").
 | Eval (held out) | 500 (250 per task) | separate; fixed seed, only used for reported results | no |
 | Demo | 1 full game | one of my own chess.com games, annotated move by move | no |
 
-That is ~12.8k positions to label. The few-shot examples (§6.2) come from the SFT training set.
+That is ~12.8k positions to label. The three few-shot examples (§6.2) are written by hand, because the baselines run
+before the training set exists, and use positions that are in no split.
 
 The final dataset is published on the Hub with a dataset card.
 
@@ -215,15 +219,17 @@ The final dataset is published on the Hub with a dataset card.
 **Base model:** [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) (listed as Apache 2.0), with its thinking mode
 turned off. Fallback if it doesn't fit the free GPUs:
 [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) (also listed as Apache 2.0). Qwen2.5-3B-Instruct is ruled
-out: its research licence is non-commercial. The choice is **fixed before the M1 baselines**, after a short QLoRA
-smoke test on Kaggle, and the exact revision and licence go in the model card.
+out: its research licence is non-commercial. The choice is **fixed in step 3, before the baselines**, after a short QLoRA
+smoke test on Kaggle and a speed test of its GGUF version on the
+laptop. The exact revision and licence go in the model card.
 
 **Stack:** PyTorch, Hugging Face TRL (`SFTTrainer`, `DPOTrainer`, `GRPOTrainer`) + PEFT, with Unsloth for speed
 and memory on free GPUs. Configs live in YAML; every run logs to W&B and pushes adapters to the Hub, so a
 Kaggle session timeout never loses work.
 
 **Compute:** Kaggle notebooks (30 free GPU hours/week, T4/P100 16 GB) for SFT and DPO. Optionally ~€15–30 of
-rented GPU time (L4/A100) for GRPO and the vLLM benchmark if the free GPUs are too slow.
+rented GPU time (L4/A100) for GRPO if the free GPUs are too slow. vLLM runs on Kaggle's **T4**, not its P100: vLLM
+[requires](https://docs.vllm.ai/en/latest/getting_started/installation/gpu.html) compute capability 7.5 or higher.
 
 ### 5.1 SFT — learn the format and the voice
 QLoRA (4-bit base, LoRA r=16, α=32, all linear layers), lr 2e-4, 2 epochs, max length 1024, loss on the answer
@@ -301,7 +307,8 @@ Judge reliability: score 50 answers by hand and report agreement with the judge.
 4. SFT + DPO
 5. SFT + DPO + GRPO
 6. Final model, AWQ 4-bit (does quantization hurt the metrics?)
-7. Reference: the teacher, *without* engine facts (how hard is the task for a large model?)
+7. Final model, **GGUF 4-bit in llama.cpp**: the version used on the laptop, so its score matters most
+8. Reference: the teacher, *without* engine facts (how hard is the task for a large model?)
 
 Each system is run with and without the `Legal moves:` list (§3.1).
 
@@ -314,6 +321,7 @@ Each system is run with and without the `Legal moves:` list (§3.1).
 | SFT + DPO | TBD | | | | |
 | + GRPO | TBD | | | | |
 | AWQ 4-bit | TBD | | | | |
+| **GGUF 4-bit (laptop)** | TBD | | | | |
 
 ---
 
@@ -321,15 +329,19 @@ Each system is run with and without the `Legal moves:` list (§3.1).
 
 1. **Merge** the LoRA adapters into the base weights (fp16).
 2. **Quantize** to AWQ 4-bit (llm-compressor). Re-run the eval harness on it (§6.2 #6).
-3. **Serve** with vLLM's OpenAI-compatible server.
-4. **Benchmark** fp16 vs AWQ on the same GPU (rented L4, or Kaggle T4 if supported): time to first token,
+3. **Export to GGUF** for the laptop: convert the merged model with llama.cpp and quantize to 4-bit (Q4_K_M to start).
+   - Re-run the eval harness on it (§6.2 #7). If it loses too much, try a larger version (Q5_K_M or Q8_0).
+   - Measure on the laptop: seconds per answer, tokens/s and peak RAM.
+   - Check that the chat template matches training and that thinking mode is off. A mismatch there can ruin a good
+     model without any error message.
+4. **Serve** with vLLM's OpenAI-compatible server.
+5. **Benchmark** fp16 vs AWQ on the same Kaggle T4, with the client in the same notebook: time to first token,
    output tokens/s, throughput at concurrency 1 / 8 / 32, peak VRAM. Results go in a README table.
-5. **Hugging Face Hub:** LoRA adapters, merged fp16 and AWQ weights, the dataset, and a **model card** (intended
+6. **Hugging Face Hub:** LoRA adapters, merged fp16, AWQ and GGUF weights, the dataset, and a **model card** (intended
    use, training data, eval table, known limitations, license).
-6. **MCP integration:** a new `chess-coach` tool, `coach_position(fen, move=None)`, that calls any
-   OpenAI-compatible endpoint (`CHESS_LLM_URL`: vLLM on a GPU, or a local llama.cpp/GGUF server on a
-   CPU-only laptop). The tool also runs `checks.py` on the answer and flags any move it can't verify:
-   runtime guardrails on top of the trained behaviour.
+7. **MCP integration:** a new `chess-coach` tool, `coach_position(fen, move=None)`, that calls any
+   OpenAI-compatible endpoint (`CHESS_LLM_URL`: LM Studio or llama.cpp on the laptop, or vLLM on a GPU). The tool also runs
+   `checks.py` on the answer and flags any move it can't verify: runtime guardrails on top of the trained behaviour.
 
 ---
 
@@ -344,7 +356,7 @@ chess-coach/
 │   ├── data/                 # sample_positions, label_stockfish, teacher_batch, filter, build_sft, build_dpo
 │   ├── train/                # sft.py, dpo.py, grpo.py + configs/*.yaml
 │   ├── evals/                # run_eval.py, judge.py, report.py
-│   └── serve/                # merge.py, quantize_awq.py, bench.py
+│   └── serve/                # merge.py, export_gguf.py, quantize_awq.py, bench.py
 ├── notebooks/                # thin Kaggle/Colab launchers that call the modules above
 ├── tests/                    # unit tests for format.py and checks.py (the part that must be right)
 └── docs/chess-llm-spec.md
@@ -355,22 +367,37 @@ the MCP server stays light: `uv sync` for the server, `uv sync --extra train` on
 
 ---
 
-## 9. Milestones (~4 weeks)
+## 9. Step-by-step plan (~4 weeks)
 
-M0 needs no GPU, account or teacher. There is no GPU on the laptop, so model runs from M1 on use Kaggle or a rented
-GPU.
+One step at a time: finish it, look at its output, then decide whether to start the next. The laptop has no GPU, so
+model runs use Kaggle (or a rented GPU), except the GGUF runs in steps 3 and 12.
 
-Measure first: the eval harness exists and the base model is scored **before** any training.
+Measure first: the untrained model is scored (step 6) **before** any training.
 
-| # | Milestone | Done when |
-|---|---|---|
-| M0 | Scaffolding + `format.py` + `checks.py` + tests | parser and checker pass unit tests on hand-written good and bad answers, including the §3.2 examples |
-| M1 | Base model fixed, node budget pilot, 500 eval positions labelled, eval harness + baselines | base and few-shot rows of the table are filled in |
-| M2 | Teacher pilot + data pipeline | teacher chosen, all splits labelled (§4.5), filtered SFT set, teacher rejection rate known |
-| M3 | SFT | SFT row filled in; adapter on the Hub |
-| M4 | DPO | DPO row filled in; ablation of synthetic vs on-policy negatives |
-| M5 | GRPO *(stretch)* | GRPO row filled in, reward curves in W&B |
-| M6 | Serving + release | AWQ row, vLLM benchmark table, model card, MCP tool, annotated demo game in the README |
+| Step | Goal | Output | Done when | Needs | Concepts to learn |
+|---|---|---|---|---|---|
+| **M0: the tools** | | | | | |
+| 1. `format.py` | turn a position into a prompt, and read an answer back | a sample prompt and a parsed answer | tests pass, including badly formatted answers | – | prompt, structured output, parsing |
+| 2. `checks.py` | referee an answer | a verdict for each rule | tests pass on good and bad answers, including the §3.2 examples | 1 | verifiable check, false positive / negative |
+| **M1: the exam** | | | | | |
+| 3. Choose the base model | check that it runs on the laptop and can be trained on Kaggle | speed and RAM on the laptop, a short QLoRA test on Kaggle | **decision: base model fixed** (§5) | Kaggle, Hugging Face | tokens, parameters, GGUF, VRAM |
+| 4. Pick the positions | separate the training, validation, GRPO and exam positions | one position file per split | no shared game, puzzle or FEN between splits (§4.1) | – | data split, leakage |
+| 5. Label the exam | set the Stockfish budget, then find the right answers | node budget; 500 eval and 300 validation positions labelled | the budget passes the pilot (§4.2) | 2, 4 | ground truth, search budget |
+| 6. Score the untrained model | know the starting point | eval harness, run with vLLM; first rows of the results table | base and few-shot rows filled in; judge compared with 50 hand-scored answers | 1–5, W&B, Claude API | baseline, few-shot, metrics, LLM judge, batch inference |
+| **M2: the lessons** | | | | | |
+| 7. Choose the teacher | compare 2–3 open-weight models on 200 positions | rejection rate, writing quality and cost of each | **decision: teacher and budget fixed** (§4.3); its reference row filled in | 2, 4, 5, teacher host | synthetic data, distillation, licences |
+| 8. Create the training set | label the training positions, generate answers, drop the bad ones | ~6k checked answers | 30 random answers read by hand; rejection rate reported | 7 | data filtering, data quality |
+| **M3–M5: the training** | | | | | |
+| 9. SFT (M3) | learn the format and the tone | adapter on the Hub | SFT row filled in; **decision: go on, or fix the data?** | 6, 8 | loss, epoch, learning rate, overfitting, LoRA |
+| 10. DPO (M4) | make fewer mistakes | ~5k pairs, second adapter | DPO row filled in; synthetic and on-policy negatives compared; **decision: is GRPO worth it?** | 9 | preference pairs, on-policy data |
+| 11. GRPO (M5, *optional*) | improve accuracy further | third adapter, reward curves | GRPO row filled in; samples read for reward hacking | 10 | reinforcement learning, reward, reward hacking |
+| **M6: the result** | | | | | |
+| 12. Laptop version | run the final model locally | GGUF file | it answers in LM Studio or llama.cpp; GGUF row, speed and RAM filled in | 10 or 11 | merging, quantization, chat template |
+| 13. vLLM server | serve the model the way a company would | AWQ version, benchmark table | fp16 and AWQ compared on a Kaggle T4; AWQ row filled in | 10 or 11 | serving, batching, latency, throughput |
+| 14. Connect and publish | use the model in chess-coach and share it | MCP tool, model and dataset pages, annotated game | the tool answers using the laptop model | 12, 13 | guardrails, model card |
+
+vLLM is met twice: as a fast way to run the exam (step 6, reused after each training stage), then as a server
+(step 13).
 
 ---
 
@@ -379,7 +406,6 @@ Measure first: the eval harness exists and the base model is scored **before** a
 - Curriculum for GRPO: puzzle positions first (one clear answer), then quiet positions.
 - Fact checks on the free text ("this hangs the knight" verified with `chess_coach.tactics.en_prise`).
 - Hugging Face Space with a board UI.
-- GGUF export for local CPU use.
 
 ## 11. Risks
 | Risk | Mitigation |
@@ -388,14 +414,15 @@ Measure first: the eval harness exists and the base model is scored **before** a
 | Free GPU limits (sessions, 30 h/week) | QLoRA, short sequences, checkpoints pushed to the Hub, small paid fallback |
 | Reward hacking in GRPO | guards in §5.3; inspect samples, not only the curves |
 | The teacher hallucinates too | it sees engine facts, and `checks.py` filters everything |
+| Too slow or too heavy on the laptop | speed test before any training (step 3); fall back to Qwen3-1.7B |
 | Eval leakage | split by game/puzzle ID first; FEN dedupe across splits |
-| Licensing | Lichess data is CC0; Stockfish (GPLv3) is used as an external tool, not redistributed; base model is listed as Apache 2.0 (§5); the teacher's licence and its host's terms must allow training on outputs, checked before M2 (§4.3) |
+| Licensing | Lichess data is CC0; Stockfish (GPLv3) is used as an external tool, not redistributed; base model is listed as Apache 2.0 (§5); the teacher's licence and its host's terms must allow training on outputs, checked before step 7 (§4.3) |
 
 ## 12. Budget
 | Item | Estimate |
 |---|---|
 | Teacher: ~10k answers × ~800 input / ~250 output tokens (~8M in, ~2.5M out, more if it reasons first) | set by the 200-position pilot |
-| Judge: ~7 systems × 500 answers × 2 prompt variants, Batch API, Sonnet-class | ~$10–15 |
+| Judge: ~8 systems × 500 answers × 2 prompt variants, Batch API, Sonnet-class | ~$10–15 |
 | GPU: Kaggle free tier, plus optional rental for GRPO and benchmarks | €0–30 |
 | **Total** | **~$10–15 + €0–30 + the teacher** |
 
@@ -414,6 +441,7 @@ Measure first: the eval harness exists and the base model is scored **before** a
 - **On-policy vs off-policy data:** answers generated by the model being trained vs. answers from elsewhere.
 - **LLM-as-judge:** a strong LLM scores outputs against a rubric. Used here only for the subjective part.
 - **vLLM:** a high-throughput inference server (paged attention, continuous batching), OpenAI-compatible API.
+- **GGUF:** the model file format used by llama.cpp and LM Studio, able to run on an ordinary CPU.
 - **AWQ (activation-aware weight quantization):** 4-bit weights that protect the most important channels;
   ~3–4× less VRAM, usually with a small quality loss, which the eval harness measures.
 - **centipawn (cp):** 1/100 of a pawn, Stockfish's unit of evaluation.
