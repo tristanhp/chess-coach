@@ -11,7 +11,13 @@ Guidance for Claude Code in this repo.
 ## How to work here: explain as you go
 The owner is learning machine learning through this project. Understanding each step matters as much as finishing it.
 
-- **Before a step:** say in plain words what it does, why it is needed and what result to expect.
+- **Start every step with a short lecture, before any code:**
+  1. Recap where we are in the project and what the previous step produced.
+  2. Re-explain from the basics the ideas this step relies on, even if they came up before (weights, tokens, loss,
+     GPU, inference...).
+  3. Teach the new ones, listed under "Concepts to learn" in spec §9, with a simple analogy and a chess example.
+  4. Say what the step does, why it is needed and what result to expect.
+  5. Invite questions, and wait for the owner's go-ahead before building.
 - **New concepts:** define each term the first time it comes up, with a small chess example where possible. Don't
   assume knowledge of ML, training or GPU vocabulary.
 - **Choices:** give the options, the trade-off and a recommendation, then let the owner decide.
