@@ -5,7 +5,7 @@ Guidance for Claude Code in this repo.
 ## What this is
 - **Stage 1, `src/chess_coach/` (working):** a local MCP server that coaches from chess.com games with Stockfish.
   See `README.md` for the tools and their limits.
-- **Stage 2, `src/chess_llm/` (not started):** fine-tune a small open model to coach without inventing moves.
+- **Stage 2, `src/chess_llm/` (step 1 of spec §9 done):** fine-tune a small open model to coach without inventing moves.
   `docs/chess-llm-spec.md` is the source of truth. Read the relevant section before working on a milestone.
 
 ## How to work here: explain as you go

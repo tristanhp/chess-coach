@@ -68,31 +68,44 @@ and the eval metric were separate code, the model could learn to satisfy one and
 
 ### 3.1 Prompt (what the model sees)
 
+Two chat messages, built by `format.build_messages`: a **system** message with the coach role and the exact answer
+format of the task, then a **user** message with the position:
+
 ```
 Task: coach            # or: review
 Side to move: White
 FEN: r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4
 Board:
-  r . b q k b . r
-  p p p p . p p p
-  . . n . . n . .
-  . . . . p . . Q
-  . . B . P . . .
-  . . . . . . . .
-  P P P P . P P P
-  R N B . K . N R
-Last moves: 1. e4 e5 2. Bc4 Nc6 3. Qh5 Nf6
+8 r . b q k b . r
+7 p p p p . p p p
+6 . . n . . n . .
+5 . . . . p . . Q
+4 . . B . P . . .
+3 . . . . . . . .
+2 P P P P . P P P
+1 R N B . K . N R
+  a b c d e f g h
 Move played: Qxf7#     # review task only
 ```
 
-The ASCII board is there because small models read FEN badly. It comes from `chess_coach.positions.ascii_board`.
+The ASCII board is there because small models read FEN badly. It comes from `chess_coach.positions.ascii_board`,
+with coordinates, so the model doesn't have to count squares.
+
+**Same instructions for every model:** base, prompted, trained and laptop. An untrained model can't know the format
+otherwise, and before/after comparisons use one prompt.
+*Trade-off:* every prompt is longer, so training and answers on the laptop are somewhat slower. Accepted for a fair
+comparison; step 3 measures the laptop speed before any training.
+
+**No move history.** The FEN already holds castling rights and en passant, the planned `coach_position` tool only
+receives a position, and puzzles come with a single earlier move, so a history could reveal that a position is a
+puzzle. The cost: the model can't comment on what was just played (except the move under `review`).
 
 **Ablation:** the same prompt plus a `Legal moves:` list. The eval reports both variants. This shows how much
 of the hallucination problem is about "reading the board" and how much is about chess judgement.
 
 ### 3.2 Answer (what the model writes)
 
-A short header that code can parse, then 2–4 sentences of natural coaching. The evaluation is a **bucket**, not
+A short header that code can parse, a `---` line, then 2–4 sentences of natural coaching. The evaluation is a **bucket**, not
 a number: a ~4B model can't predict centipawns from a position alone, but it can learn "White is better".
 
 `coach` task (after 1. e4 e5 2. Nf3 d5 3. exd5 Qxd5, White to move):
@@ -117,7 +130,12 @@ Qxe4+ Be2, ...Nf3# is mate. Bxf7+ was better because it forces the king to move 
 ```
 
 - `Line:` in `coach` starts with the suggested move. In `review` it starts with the opponent's reply to the
-  **played** move.
+  **played** move, and is `none` when the played move ends the game.
+- **Parser strictness** (`format.parse_answer`): capitals in field names and fixed words, extra spaces and blank
+  lines are forgiven. Missing, duplicate, unknown or out-of-order fields, unknown verdicts or assessments, move
+  numbers or other non-moves in a move field, a missing `---` and an empty explanation are format failures. All of
+  them are reported. The parser checks only that a move *looks* like one (capitals matter: `Bxc4` is not `bxc4`);
+  legality, the start of `Line:` and the sentence count belong to `checks.py`.
 - If the played move is the engine's top move, the verdict is `best` and the header says `Better was: none`.
   `none` with any other verdict, or `best` with a move in that field, is a format failure.
 - Assessment buckets (from the win% of the side to move, using `chess_coach.analysis.win_pct`): *White/Black

@@ -25,3 +25,6 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
+
+[tool.uv.build-backend]
+module-name = ["chess_coach", "chess_llm"]
